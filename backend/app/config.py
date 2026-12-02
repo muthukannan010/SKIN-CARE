@@ -6,6 +6,7 @@ Every configurable value lives here — nothing is hard-coded in app code.
 """
 
 from pathlib import Path
+from typing import Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -33,8 +34,10 @@ class Settings(BaseSettings):
     # ── Ollama Local LLM ──────────────────────────────────────────────────────
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "medgemma:27b"
-    ollama_timeout: float = 120.0
-    ollama_num_ctx: int = 4096
+    ollama_timeout: float = 600.0
+    ollama_num_ctx: int = 1024
+    ollama_num_predict: int = 128
+    ollama_num_gpu: Optional[int] = 0
     max_upload_size_mb: int = 10
 
     # ── Pydantic Settings config ───────────────────────────────────────────────
