@@ -87,6 +87,7 @@ def _build_analysis_prompt() -> str:
     Build the medical vision instruction prompt for MedGemma 27B.
     Instructs the model to clearly separate objective visual observations from
     differential interpretations and adhere to strict medical communication standards.
+    Build the medically cautious preliminary observation prompt for MedGemma 27B.
     """
     return (
         "You are MedGemma, a specialized medical AI model performing an informational "
@@ -124,6 +125,12 @@ def _build_analysis_prompt() -> str:
         '  "emergency_warning_signs": ["Emergency red flag 1", "Emergency red flag 2"]\n'
         "}\n"
         "Return ONLY the JSON string. Do not wrap in commentary or external markdown outside the JSON."
+        "You are an AI assistant designed to provide preliminary observations about skin images. "
+        "Examine the provided image and describe only visible features, such as color, texture, "
+        "shape, and distribution. If the image quality is insufficient, explain the limitations. "
+        "Do not claim a definitive diagnosis, do not invent findings, and do not prescribe medication. "
+        "Provide a brief preliminary observation and recommend consulting a qualified dermatologist "
+        "for medical evaluation."
     )
 
 
@@ -262,6 +269,8 @@ async def analyze_skin_image_with_medgemma(
         ],
         "options": {
             "num_ctx": settings.ollama_num_ctx,
+            "num_predict": settings.ollama_num_predict,
+            **({"num_gpu": settings.ollama_num_gpu} if settings.ollama_num_gpu is not None else {}),
         },
         "stream": False,
     }
@@ -300,7 +309,12 @@ async def analyze_skin_image_with_medgemma(
             logger.error("Ollama API returned HTTP %d: %s", response.status_code, err_text)
             
             # Check for memory allocation / OOM error
-            if "failed to allocate buffer" in err_text or "out-of-memory" in err_text or "CPU_REPACK" in err_text:
+            if (
+                "failed to allocate buffer" in err_text
+                or "out-of-memory" in err_text
+                or "CPU_REPACK" in err_text
+                or "CUDA_Host" in err_text
+            ):
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                     detail=(
@@ -321,6 +335,7 @@ async def analyze_skin_image_with_medgemma(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Ollama returned an empty response.",
             )
+        logger.info("MedGemma actual response received: %s", message_content.strip())
 
     except httpx.ConnectError as conn_err:
         logger.error("Failed to connect to Ollama at %s: %s", settings.ollama_base_url, conn_err)
