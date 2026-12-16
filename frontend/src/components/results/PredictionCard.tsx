@@ -2,7 +2,7 @@ import React from 'react';
 import { Prediction } from '../../types';
 
 interface ConfidenceIndicatorProps {
-  confidence: number;
+  confidence: number | null | undefined;
   size?: 'sm' | 'md' | 'lg';
   showLabel?: boolean;
 }
@@ -10,7 +10,16 @@ interface ConfidenceIndicatorProps {
 export const ConfidenceIndicator: React.FC<ConfidenceIndicatorProps> = ({
   confidence, size = 'md', showLabel = true
 }) => {
-  const pct = Math.round(confidence * 100);
+  if (confidence === null || confidence === undefined || Number.isNaN(confidence)) {
+    if (!showLabel) return null;
+    return (
+      <div style={{ fontSize: '0.8125rem', color: 'var(--color-slate-500)', fontStyle: 'italic' }}>
+        Preliminary AI observation (no calibrated probability)
+      </div>
+    );
+  }
+
+  const pct = Math.max(0, Math.min(100, Math.round(confidence <= 1 ? confidence * 100 : confidence)));
   const color =
     pct >= 80 ? 'var(--color-teal-500)' :
     pct >= 60 ? 'var(--color-warning)' :

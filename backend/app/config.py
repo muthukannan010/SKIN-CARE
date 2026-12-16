@@ -34,19 +34,40 @@ class Settings(BaseSettings):
     # ── Ollama Local LLM ──────────────────────────────────────────────────────
     ollama_base_url: str = "http://localhost:11434"
     ollama_model: str = "medgemma:27b"
-    ollama_timeout: float = 600.0
-    ollama_num_ctx: int = 1024
-    ollama_num_predict: int = 128
+    ollama_timeout: float = 180.0
+    ollama_num_ctx: int = 2048
+    ollama_num_predict: int = 512
     ollama_num_gpu: Optional[int] = 0
     max_upload_size_mb: int = 10
 
+    # ── Supabase Persistence ──────────────────────────────────────────────────
+    supabase_url: Optional[str] = None
+    supabase_service_role_key: Optional[str] = None
+    supabase_key: Optional[str] = None
+    supabase_storage_bucket: str = "skin-scans"
+    next_public_supabase_url: Optional[str] = None
+    next_public_supabase_publishable_key: Optional[str] = None
+
     # ── Pydantic Settings config ───────────────────────────────────────────────
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=(".env", ".env.local"),
         env_file_encoding="utf-8",
         case_sensitive=False,
         extra="ignore",
     )
+
+    @property
+    def resolved_supabase_url(self) -> str:
+        return (self.supabase_url or self.next_public_supabase_url or "").rstrip("/")
+
+    @property
+    def resolved_supabase_key(self) -> str:
+        return (
+            self.supabase_service_role_key
+            or self.supabase_key
+            or self.next_public_supabase_publishable_key
+            or ""
+        )
 
     @property
     def allowed_origins_list(self) -> list[str]:

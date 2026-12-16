@@ -37,10 +37,10 @@ export function removeLocalHistoryItem(id: string): void {
 
 // ─── Normalizer Helper ──────────────────────────────────────────────────────
 function normalizeHistoryItem(item: any): HistoryItem {
-  const confRaw = item.confidence ?? item.confidence_score ?? 85;
+  const confRaw = item.confidence ?? item.confidence_score ?? null;
   const conf = typeof confRaw === 'number'
     ? (confRaw <= 1 ? Math.round(confRaw * 100) : Math.round(confRaw))
-    : 85;
+    : null;
 
   return {
     id: String(item.id || item.scan_id || item._id || Date.now()),
@@ -52,10 +52,10 @@ function normalizeHistoryItem(item: any): HistoryItem {
 }
 
 export function normalizeAnalysisResult(data: any): AnalysisResult {
-  const confRaw = data.confidence ?? data.confidence_score ?? 85;
+  const confRaw = data.confidence ?? data.confidence_score ?? null;
   const conf = typeof confRaw === 'number'
     ? (confRaw <= 1 ? Math.round(confRaw * 100) : Math.round(confRaw))
-    : 85;
+    : null;
 
   const condition = data.predicted_condition || data.disease_name || data.condition || 'Eczema (Atopic Dermatitis)';
 

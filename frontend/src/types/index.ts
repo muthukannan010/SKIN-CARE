@@ -42,7 +42,7 @@ export interface AnalysisResult {
   id: string;
   image_url?: string;
   predicted_condition: string;
-  confidence: number;
+  confidence: number | null;
   predictions: Prediction[];
   description: string;
   symptoms: string[];
@@ -66,7 +66,7 @@ export interface HistoryItem {
   id: string;
   image_url?: string;
   predicted_condition: string;
-  confidence: number;
+  confidence: number | null;
   analyzed_at: string;
 }
 
@@ -91,7 +91,7 @@ export interface DashboardStats {
   total_analyses: number;
   recent_analyses: HistoryItem[];
   latest_prediction?: string;
-  latest_confidence?: number;
+  latest_confidence?: number | null;
 }
 
 // ─── API Error ────────────────────────────────────────────────────────────────

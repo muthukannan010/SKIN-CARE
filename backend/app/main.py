@@ -28,6 +28,15 @@ from pydantic import BaseModel
 
 from app.config import settings
 from app.services.ollama_service import analyze_skin_image_with_medgemma, check_ollama_health
+from app.services.supabase_service import (
+    delete_analysis,
+    delete_skin_image,
+    get_analysis,
+    get_dashboard_stats as fetch_dashboard_stats,
+    list_analyses,
+    save_analysis,
+    upload_skin_image,
+)
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.DEBUG if settings.debug else logging.INFO)
@@ -108,10 +117,13 @@ async def model_status():
 
 
 @app.post("/api/analyze", tags=["Analysis"])
-async def analyze_image(image: UploadFile = File(...)):
+async def analyze_image(
+    image: UploadFile = File(...),
+    authorization: Optional[str] = Header(None),
+):
     """
-    Analyzes an uploaded skin image using the local MedGemma 27B model via Ollama.
-    Returns structured analysis results matching the NEXORA AI frontend contract.
+    Analyzes an uploaded skin image using the local MedGemma model via Ollama.
+    Saves successfully validated analyses against the authenticated user.
     """
     if not image or not image.filename:
         raise HTTPException(
@@ -127,13 +139,23 @@ async def analyze_image(image: UploadFile = File(...)):
             detail="Uploaded image is empty. Please select a valid photo.",
         )
 
+    user = await auth_me(authorization)
     result = await analyze_skin_image_with_medgemma(
         image_bytes=contents,
         filename=image.filename,
         declared_content_type=image.content_type,
     )
     if isinstance(result, dict) and "result" in result:
-        _SCANS_DB.insert(0, result["result"])
+        scan_record = result["result"]
+        scan_record["user_id"] = user["id"]
+        storage_path = await upload_skin_image(
+            image_bytes=contents,
+            user_id=user["id"],
+            scan_id=scan_record["id"],
+            mime_type=image.content_type or "image/jpeg",
+        )
+        scan_record["image_path"] = storage_path
+        await save_analysis(scan_record, user_id=user["id"])
     return result
 
 
@@ -311,61 +333,56 @@ async def update_profile_image(
     return user
 
 
-# ── History & Dashboard storage & routes ───────────────────────────────────────
-
-_SCANS_DB: list[dict] = []
+# ── History & Dashboard routes (Supabase PostgreSQL) ──────────────────────────
 
 
 @app.get("/api/history", tags=["History"])
-async def get_history(page: int = 1, per_page: int = 10):
+async def get_history(
+    page: int = 1,
+    per_page: int = 10,
+    authorization: Optional[str] = Header(None),
+):
     """
-    Returns paginated scan history.
+    Returns paginated scan history for the authenticated user from Supabase.
     """
-    start = (page - 1) * per_page
-    end = start + per_page
-    items = _SCANS_DB[start:end]
-    return {
-        "items": items,
-        "total": len(_SCANS_DB),
-        "page": page,
-        "per_page": per_page,
-        "has_next": end < len(_SCANS_DB),
-    }
+    user = await auth_me(authorization)
+    return await list_analyses(user_id=user["id"], page=page, per_page=per_page)
 
 
 @app.get("/api/history/{scan_id}", tags=["History"])
-async def get_history_detail(scan_id: str):
+async def get_history_detail(
+    scan_id: str,
+    authorization: Optional[str] = Header(None),
+):
     """
-    Returns specific historical scan report by ID.
+    Returns specific historical scan report by ID for the authenticated user.
     """
-    for scan in _SCANS_DB:
-        if str(scan.get("id")) == scan_id:
-            return scan
-    raise HTTPException(status_code=404, detail="Scan record not found.")
+    user = await auth_me(authorization)
+    return await get_analysis(scan_id=scan_id, user_id=user["id"])
 
 
 @app.delete("/api/history/{scan_id}", tags=["History"])
-async def delete_history_item(scan_id: str):
+async def delete_history_item(
+    scan_id: str,
+    authorization: Optional[str] = Header(None),
+):
     """
-    Deletes a historical scan record.
+    Deletes a historical scan record and its private storage image owned by the authenticated user.
     """
-    global _SCANS_DB
-    _SCANS_DB = [s for s in _SCANS_DB if str(s.get("id")) != scan_id]
-    return {"message": "Analysis deleted successfully."}
+    user = await auth_me(authorization)
+    existing = await get_analysis(scan_id=scan_id, user_id=user["id"])
+    res = await delete_analysis(scan_id=scan_id, user_id=user["id"])
+    await delete_skin_image(existing.get("image_path"))
+    return res
 
 
 @app.get("/api/dashboard/stats", tags=["Dashboard"])
-async def get_dashboard_stats():
+async def get_dashboard_stats(authorization: Optional[str] = Header(None)):
     """
     Returns user aggregate statistics for dashboard metrics.
     """
-    latest = _SCANS_DB[0] if _SCANS_DB else None
-    return {
-        "total_analyses": len(_SCANS_DB),
-        "recent_analyses": _SCANS_DB[:5],
-        "latest_prediction": latest.get("predicted_condition") if latest else None,
-        "latest_confidence": latest.get("confidence") if latest else None,
-    }
+    user = await auth_me(authorization)
+    return await fetch_dashboard_stats(user_id=user["id"])
 
 # ── Static frontend (single-host) ─────────────────────────────────────────────
 # Mount the Vite build output so FastAPI serves the React app.

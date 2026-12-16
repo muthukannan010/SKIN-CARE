@@ -11,6 +11,7 @@ Handles:
     and OOM/server errors with sanitized logging (no image data or credentials).
 """
 
+import asyncio
 import base64
 import json
 import logging
@@ -22,10 +23,14 @@ from uuid import uuid4
 
 import httpx
 from fastapi import HTTPException, status
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.config import settings
 
 logger = logging.getLogger(__name__)
+
+# Serialize local Ollama vision inference to prevent concurrent OOM/CPU thrashing
+_inference_semaphore = asyncio.Semaphore(1)
 
 # Valid image magic byte prefixes
 MAGIC_BYTES = {
@@ -82,55 +87,53 @@ def validate_image_bytes(data: bytes, declared_content_type: Optional[str] = Non
     return resolved_type
 
 
+class MedGemmaAnalysisSchema(BaseModel):
+    """Strict Pydantic schema for validating MedGemma's structured JSON output."""
+
+    predicted_condition: str = Field(..., min_length=1)
+    observations: str = Field(..., min_length=1)
+    explanation: str = Field(..., min_length=1)
+    symptoms: List[str] = Field(default_factory=list)
+    possible_causes: List[str] = Field(default_factory=list)
+    supportive_care: List[str] = Field(default_factory=list)
+    prevention: List[str] = Field(default_factory=list)
+    when_to_see_doctor: List[str] = Field(default_factory=list)
+    emergency_warning_signs: List[str] = Field(default_factory=list)
+
+    @field_validator("predicted_condition", "observations", "explanation")
+    @classmethod
+    def _must_not_be_blank(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("Field must not be blank.")
+        return cleaned
+
+
 def _build_analysis_prompt() -> str:
     """
-    Build the medical vision instruction prompt for MedGemma 27B.
-    Instructs the model to clearly separate objective visual observations from
-    differential interpretations and adhere to strict medical communication standards.
-    Build the medically cautious preliminary observation prompt for MedGemma 27B.
+    Build the medically cautious preliminary observation prompt for MedGemma.
+    Instructs the model to return strict JSON without fabricating confidence scores
+    or definitive diagnoses.
     """
     return (
-        "You are MedGemma, a specialized medical AI model performing an informational "
-        "dermatological visual assessment of the provided skin photograph.\n\n"
-        "Carefully inspect the visual features in the image. Follow these clinical principles:\n"
-        "1. VISUAL OBSERVATIONS: Objectively describe visible morphological features: lesion type "
-        "(macule, papule, plaque, nodule, etc.), borders/margins, coloration/pigment distribution, "
-        "surface texture (scaling, crusting, smooth, ulcerated), and adjacent skin appearance.\n"
-        "2. DIFFERENTIAL CONSIDERATIONS: Identify 1 to 3 possible dermatological conditions consistent "
-        "with these visual findings. Do NOT express diagnostic certainty. Clearly distinguish observations "
-        "from possible interpretations.\n"
-        "3. EXPLANATION: Explain the pathophysiology and why the observed visual patterns suggest these possibilities.\n"
-        "4. PRECAUTIONS & SUPPORTIVE CARE: Provide non-prescription, supportive skin barrier care suggestions.\n"
-        "5. PROFESSIONAL CONSULTATION: Explicitly state when and why an evaluation by a board-certified "
-        "dermatologist is necessary (e.g. for dermoscopy, biopsy, or prescription treatment).\n"
-        "6. EMERGENCY WARNING SIGNS: Highlight red-flag symptoms that warrant immediate medical attention.\n"
-        "7. DO NOT FABRICATE CONFIDENCE SCORES OR CERTAINTY: Estimate an assessment visual correlation score (1-100) "
-        "based strictly on image clarity and typicality of features.\n\n"
-        "Respond ONLY with a single valid JSON object following this exact schema:\n"
-        "{\n"
-        '  "predicted_condition": "Primary possible dermatological condition",\n'
-        '  "observations": "Factual description of visible lesion characteristics, borders, colors, and textures.",\n'
-        '  "explanation": "Contextual medical explanation of the condition and how the visual findings correlate.",\n'
-        '  "confidence_score": 75,\n'
-        '  "differential_predictions": [\n'
-        '    {"condition": "Primary condition name", "confidence": 75},\n'
-        '    {"condition": "Differential alternative 1", "confidence": 20},\n'
-        '    {"condition": "Differential alternative 2", "confidence": 10}\n'
-        "  ],\n"
-        '  "symptoms": ["Symptom 1", "Symptom 2", "Symptom 3"],\n'
-        '  "possible_causes": ["Cause/Risk factor 1", "Cause/Risk factor 2"],\n'
-        '  "supportive_care": ["Care tip 1", "Care tip 2", "Care tip 3"],\n'
-        '  "prevention": ["Prevention measure 1", "Prevention measure 2"],\n'
-        '  "when_to_see_doctor": ["Clinical trigger 1", "Clinical trigger 2"],\n'
-        '  "emergency_warning_signs": ["Emergency red flag 1", "Emergency red flag 2"]\n'
-        "}\n"
-        "Return ONLY the JSON string. Do not wrap in commentary or external markdown outside the JSON."
         "You are an AI assistant designed to provide preliminary observations about skin images. "
         "Examine the provided image and describe only visible features, such as color, texture, "
         "shape, and distribution. If the image quality is insufficient, explain the limitations. "
-        "Do not claim a definitive diagnosis, do not invent findings, and do not prescribe medication. "
-        "Provide a brief preliminary observation and recommend consulting a qualified dermatologist "
-        "for medical evaluation."
+        "Do not claim a definitive diagnosis, do not invent findings, do not fabricate confidence "
+        "scores, and do not prescribe medication. Recommend consulting a qualified dermatologist "
+        "for medical evaluation.\n\n"
+        "Respond ONLY with a valid JSON object matching this exact schema:\n"
+        "{\n"
+        '  "predicted_condition": "Brief preliminary visual category (not a definitive diagnosis)",\n'
+        '  "observations": "Objective description of visible color, texture, shape, borders, and distribution",\n'
+        '  "explanation": "Brief explanation of what these visual features may indicate and image limitations",\n'
+        '  "symptoms": [],\n'
+        '  "possible_causes": [],\n'
+        '  "supportive_care": ["General non-prescription skin care precaution if appropriate"],\n'
+        '  "prevention": [],\n'
+        '  "when_to_see_doctor": ["Consult a qualified dermatologist for clinical evaluation and diagnosis"],\n'
+        '  "emergency_warning_signs": []\n'
+        "}"
     )
 
 
@@ -157,38 +160,24 @@ def _extract_json_payload(raw_text: str) -> Dict[str, Any]:
     if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
         candidate = cleaned[start_idx : end_idx + 1]
         try:
-            return json.loads(candidate)
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
         except json.JSONDecodeError as decode_err:
             logger.warning("JSON parsing of candidate block failed: %s", decode_err)
 
     # Direct parse attempt
     try:
-        return json.loads(cleaned)
-    except json.JSONDecodeError:
-        logger.warning("Direct JSON decode failed; attempting regex extraction.")
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError as decode_err:
+        logger.error("Failed to parse JSON from model response: %s", decode_err)
 
-    # Fallback heuristic: construct structured dictionary from text
-    return {
-        "predicted_condition": "Dermatological Visual Assessment",
-        "observations": cleaned[:500],
-        "explanation": "Assessment derived from visual inspection of visible skin morphology.",
-        "confidence_score": 60,
-        "differential_predictions": [
-            {"condition": "Dermatological Visual Assessment", "confidence": 60}
-        ],
-        "symptoms": ["Visible cutaneous inflammation or lesion"],
-        "possible_causes": ["Multifactorial skin barrier or cellular response"],
-        "supportive_care": ["Keep skin clean and hydrated with gentle, fragrance-free emollients"],
-        "prevention": ["Protect skin from irritants and excessive UV exposure"],
-        "when_to_see_doctor": [
-            "Lesion changes in size, shape, or color",
-            "Symptoms persist or worsen over 1-2 weeks",
-        ],
-        "emergency_warning_signs": [
-            "Rapidly expanding redness with high fever or severe pain",
-            "Signs of acute infection or difficulty breathing",
-        ],
-    }
+    raise HTTPException(
+        status_code=status.HTTP_502_BAD_GATEWAY,
+        detail="Model returned malformed or incomplete JSON that could not be parsed.",
+    )
 
 
 async def check_ollama_health() -> Dict[str, Any]:
@@ -267,6 +256,7 @@ async def analyze_skin_image_with_medgemma(
                 "images": [b64_image],
             }
         ],
+        "format": "json",
         "options": {
             "num_ctx": settings.ollama_num_ctx,
             "num_predict": settings.ollama_num_predict,
@@ -280,12 +270,13 @@ async def analyze_skin_image_with_medgemma(
     t_start = time.time()
 
     try:
-        async with httpx.AsyncClient(timeout=settings.ollama_timeout) as client:
-            response = await client.post(
-                chat_endpoint,
-                json=chat_payload,
-                headers={"Content-Type": "application/json"},
-            )
+        async with _inference_semaphore:
+            async with httpx.AsyncClient(timeout=settings.ollama_timeout) as client:
+                response = await client.post(
+                    chat_endpoint,
+                    json=chat_payload,
+                    headers={"Content-Type": "application/json"},
+                )
 
         duration_sec = time.time() - t_start
         logger.info(
@@ -346,6 +337,9 @@ async def analyze_skin_image_with_medgemma(
                 "Ensure Ollama is running (`ollama serve`)."
             ),
         )
+    except asyncio.CancelledError:
+        logger.warning("MedGemma inference request was cancelled by client for file=%s", filename)
+        raise
     except httpx.TimeoutException:
         logger.error(
             "Ollama request timed out after %.1fs for model %s",
@@ -360,105 +354,27 @@ async def analyze_skin_image_with_medgemma(
             ),
         )
 
-    # 5. Parse and normalize structured output
-    parsed = _extract_json_payload(message_content)
-
-    # Extract fields with safe defaults
-    condition = (
-        parsed.get("predicted_condition")
-        or parsed.get("condition")
-        or "Cutaneous Feature Assessment"
-    )
-
-    raw_conf = parsed.get("confidence_score") or parsed.get("confidence") or 70
+    # 5. Parse and strictly validate structured output with Pydantic
+    raw_parsed = _extract_json_payload(message_content)
     try:
-        conf_int = int(round(float(raw_conf)))
-        conf_int = max(1, min(100, conf_int))
-    except (TypeError, ValueError):
-        conf_int = 70
-
-    # Observations & Explanation separated clearly
-    observations = parsed.get("observations") or "Surface dermatological features noted in submitted photograph."
-    explanation = (
-        parsed.get("explanation")
-        or "Visual patterns correspond to documented cutaneous manifestations. Definitive evaluation requires clinical examination."
-    )
+        validated = MedGemmaAnalysisSchema.model_validate(raw_parsed)
+    except ValidationError as val_err:
+        logger.error("MedGemma response failed schema validation: %s", val_err)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Model response failed structured schema validation.",
+        )
 
     combined_description = (
-        f"### Visible Image Observations\n{observations}\n\n"
-        f"### Clinical Context & Explanation\n{explanation}"
+        f"### Preliminary Visual Observations\n{validated.observations}\n\n"
+        f"### Explanation & Limitations\n{validated.explanation}\n\n"
+        f"*Disclaimer: This is an informational AI observation, not a medical diagnosis. "
+        f"Please consult a qualified dermatologist for clinical evaluation.*"
     )
 
-    # Predictions array
-    raw_diffs = parsed.get("differential_predictions") or parsed.get("predictions") or []
-    predictions_list: List[Dict[str, Any]] = []
-    if isinstance(raw_diffs, list) and len(raw_diffs) > 0:
-        for idx, diff in enumerate(raw_diffs):
-            if isinstance(diff, dict):
-                c_name = diff.get("condition") or diff.get("name") or f"Differential {idx+1}"
-                c_conf = diff.get("confidence", max(10, conf_int - idx * 25))
-                try:
-                    c_conf_int = int(round(float(c_conf)))
-                except (ValueError, TypeError):
-                    c_conf_int = max(10, conf_int - idx * 25)
-                predictions_list.append(
-                    {
-                        "condition": str(c_name),
-                        "confidence": c_conf_int,
-                        "rank": idx + 1,
-                    }
-                )
-    if not predictions_list:
-        predictions_list = [
-            {"condition": condition, "confidence": conf_int, "rank": 1}
-        ]
-
-    def _ensure_list(val: Any, default: List[str]) -> List[str]:
-        if isinstance(val, list) and len(val) > 0:
-            return [str(x) for x in val if str(x).strip()]
-        if isinstance(val, str) and val.strip():
-            return [val.strip()]
-        return default
-
-    symptoms = _ensure_list(
-        parsed.get("symptoms"),
-        ["Localized cutaneous inflammation", "Visible alteration in skin surface texture"],
-    )
-    possible_causes = _ensure_list(
-        parsed.get("possible_causes"),
-        ["Environmental or contact barrier factors", "Cutaneous cellular or inflammatory response"],
-    )
-    supportive_care = _ensure_list(
-        parsed.get("supportive_care"),
-        [
-            "Maintain gentle barrier hydration using fragrance-free ceramides",
-            "Avoid scrubbing, picking, or aggressive mechanical friction",
-            "Use mild, pH-balanced non-soap cleansers",
-        ],
-    )
-    prevention = _ensure_list(
-        parsed.get("prevention"),
-        [
-            "Protect skin with broad-spectrum mineral sunscreen (SPF 30+)",
-            "Moisturize promptly after bathing to preserve skin barrier hydration",
-        ],
-    )
-    when_to_see_doctor = _ensure_list(
-        parsed.get("when_to_see_doctor"),
-        [
-            "Lesion demonstrates changes in size, shape, borders, or color",
-            "Symptoms fail to improve after 7 to 10 days of basic barrier care",
-            "Lesion bleeds, oozes, or develops persistent ulceration",
-        ],
-    )
-    emergency_warning_signs = _ensure_list(
-        parsed.get("emergency_warning_signs"),
-        [
-            "Rapidly spreading redness accompanied by high fever or systemic chills",
-            "Severe localized pain, swelling, or purulent drainage",
-            "Swelling spreading toward the eyes, lips, or airway",
-        ],
-    )
+    when_to_see_doctor = validated.when_to_see_doctor or [
+        "Consult a qualified dermatologist for an accurate clinical evaluation and diagnosis."
+    ]
 
     analysis_id = f"scan_{uuid4().hex[:12]}"
     analyzed_at = datetime.now(timezone.utc).isoformat()
@@ -466,23 +382,23 @@ async def analyze_skin_image_with_medgemma(
     analysis_result = {
         "id": analysis_id,
         "image_url": preview_data_url,
-        "predicted_condition": condition,
-        "confidence": conf_int,
-        "predictions": predictions_list,
+        "predicted_condition": validated.predicted_condition,
+        "confidence": None,
+        "predictions": [],
         "description": combined_description,
-        "symptoms": symptoms,
-        "possible_causes": possible_causes,
-        "supportive_care": supportive_care,
-        "prevention": prevention,
+        "symptoms": validated.symptoms,
+        "possible_causes": validated.possible_causes,
+        "supportive_care": validated.supportive_care,
+        "prevention": validated.prevention,
         "when_to_see_doctor": when_to_see_doctor,
-        "emergency_warning_signs": emergency_warning_signs,
-        "model_version": f"MedGemma-27B (Ollama/{settings.ollama_model})",
+        "emergency_warning_signs": validated.emergency_warning_signs,
+        "model_version": settings.ollama_model,
         "analyzed_at": analyzed_at,
         "user_id": "user_current",
     }
 
     return {
         "result": analysis_result,
-        "message": "Analysis completed successfully with MedGemma 27B.",
+        "message": f"Analysis completed successfully with {settings.ollama_model}.",
     }
 
