@@ -104,12 +104,14 @@ const AnalysisResult: React.FC = () => {
                   {/* Primary Result */}
                   <div className="card" style={{ border: '2px solid var(--color-teal-200)' }}>
                     <p style={{ fontSize: '0.75rem', fontWeight: 700, color: 'var(--color-teal-700)', textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: '0.4rem' }}>
-                      Top Prediction
+                      Preliminary Observation
                     </p>
                     <p style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem', fontWeight: 800, color: 'var(--color-slate-900)', marginBottom: '1rem' }}>
                       {result.predicted_condition}
                     </p>
-                    <ConfidenceIndicator confidence={result.confidence} />
+                    {result.confidence !== null && result.confidence !== undefined && (
+                      <ConfidenceIndicator confidence={result.confidence} />
+                    )}
                   </div>
 
                   {/* Meta */}
